@@ -173,10 +173,11 @@ def test_parse_bearer():
 # ── 인가 규칙: 과도기 (GAMDO_AUTH_REQUIRED 없음) ──
 
 
-def test_transition_no_header_passes_without_app_token(client, caplog):
-    # 헤더를 보내지 않는 기존 앱 빌드가 계속 동작해야 한다
+def test_transition_no_header_without_user_id_passes(client, caplog):
+    # 세션 없는 요청도 user_id가 없으면(대표 사진을 건드리지 않으면) 과도기에 통과한다.
+    # user_id를 보내는 옛 빌드는 401 — test_analyze_user_with_user_id_needs_session_in_transition
     with caplog.at_level(logging.WARNING, logger="gamdo-agent"):
-        r = client.post("/api/analyze-user", json={"user_id": "123"})
+        r = client.post("/api/analyze-user", json={})
     assert r.status_code == 200 and r.json()["success"] is True
     assert any("과도기" in rec.getMessage() for rec in caplog.records)
 
@@ -294,9 +295,32 @@ def test_forbidden_user_does_not_call_model(client, monkeypatch):
     assert calls == []
 
 
-def test_reference_images_without_session_in_transition(client):
-    # 과도기에는 세션 없이도 조회 가능 (기존 앱 빌드)
-    assert client.get("/api/reference-images/222").status_code == 200
+def test_reference_images_without_session_rejected_in_transition(client):
+    # 과도기에도 남의 대표 사진은 세션 없이 받아 갈 수 없다
+    _assert_error(client.get("/api/reference-images/222"), 401, "session_invalid")
+
+
+def test_reference_images_with_own_session(client):
+    r = client.get("/api/reference-images/111", headers=_bearer(_session("111")))
+    assert r.status_code == 200
+
+
+def test_analyze_user_with_user_id_needs_session_in_transition(client, monkeypatch):
+    # 세션 없이 user_id를 넣어 남의 대표 사진을 덮어쓰지 못한다 (모델도 부르지 않는다)
+    calls = []
+    monkeypatch.setattr(server, "analyze_user", lambda **kw: calls.append(kw) or {})
+    _assert_error(client.post("/api/analyze-user", json={"user_id": "222"}), 401, "session_invalid")
+    _assert_error(
+        client.post("/api/analyze-user", json={"user_id": "222"}, headers=_bearer("v1.bad.token")),
+        401, "session_invalid",
+    )
+    assert calls == []
+
+
+def test_analyze_user_service_token_with_user_id_allowed(client, monkeypatch):
+    monkeypatch.setattr(server, "APP_TOKEN", "apptok")
+    r = client.post("/api/analyze-user", json={"user_id": "222"}, headers=_bearer("apptok"))
+    assert r.status_code == 200
 
 
 # ── 면제 경로 ──
@@ -619,3 +643,27 @@ def test_firebase_mint_failure_is_503(client, monkeypatch, tmp_path, fake_fireba
 def test_redact_hides_session_and_firebase_tokens():
     out = server._redact('{"session_token": "v1.abc.def", "firebase_token": "eyJ"}')
     assert "v1.abc.def" not in out and "eyJ" not in out
+
+
+@pytest.mark.parametrize("path", ["/api/analyze-and-transform", "/api/jobs/analyze-and-transform"])
+def test_analyze_without_session_ignores_user_id(client, monkeypatch, path):
+    # 세션 없이 남의 user_id를 넣어도 그 사람의 대표 사진을 읽지 않는다 (분석 자체는 진행)
+    looked_up = []
+    monkeypatch.setattr(server, "get_reference_image_paths", lambda uid: looked_up.append(uid) or [])
+    seen = []
+    monkeypatch.setattr(server, "_run_analyze_and_transform", lambda req: seen.append(req.user_id) or {"success": True})
+    monkeypatch.setattr(server, "_analyze_job_fn", lambda req: (seen.append(req.user_id), lambda: {"success": True})[1])
+    client.post(path, json={"image_base64": "AAAA", "user_id": "222"})
+    assert seen == [""]
+    assert looked_up == []
+
+
+def test_analyze_with_own_session_keeps_user_id(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(server, "_run_analyze_and_transform", lambda req: seen.append(req.user_id) or {"success": True})
+    client.post(
+        "/api/analyze-and-transform",
+        json={"image_base64": "AAAA", "user_id": "111"},
+        headers=_bearer(_session("111")),
+    )
+    assert seen == ["111"]

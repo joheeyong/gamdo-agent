@@ -282,6 +282,31 @@ def _check_user(ctx: AuthContext | None, user_id: str | None) -> None:
         raise AuthError(403, "forbidden_user", "다른 사용자의 데이터에는 접근할 수 없습니다")
 
 
+def _require_owner_session(ctx: AuthContext | None, user_id: str | None) -> None:
+    """user_id의 데이터(대표 사진)를 읽거나 바꾸는 요청은 과도기에도 그 사용자의 세션이 있어야 한다.
+
+    과도기 통과(세션 없음)를 허용하면 남의 user_id만 알아도 대표 사진을 받아 가거나
+    덮어쓸 수 있다. 서비스 토큰은 기존처럼 허용한다.
+    """
+    if not isinstance(ctx, AuthContext):
+        return
+    if user_id and not ctx.uid and not ctx.service:
+        raise _session_invalid()
+    _check_user(ctx, user_id)
+
+
+def _drop_anonymous_user_id(ctx: AuthContext | None, req: AnalyzeAndTransformRequest) -> AnalyzeAndTransformRequest:
+    """세션 없이(과도기) 온 분석 요청은 user_id를 비운다.
+
+    user_id가 있으면 그 사용자의 대표 사진을 읽어 모델에 보낸다. 세션 없이 남의
+    user_id를 넣어 그 사진을 쓰지 못하게, 대표 사진 맞춤 없이 분석만 한다.
+    """
+    if isinstance(ctx, AuthContext) and req.user_id and not ctx.uid and not ctx.service:
+        log.warning("auth: 세션 없는 분석 요청 — user_id를 무시하고 대표 사진 없이 진행")
+        return req.model_copy(update={"user_id": ""})
+    return req
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "gamdo-agent"}
@@ -316,7 +341,7 @@ def api_analyze_user(
     ctx: AuthContext = Depends(require_auth),
 ):
     """사용자의 게시글/피드/스토리를 분석하여 스타일 프로필을 반환합니다."""
-    _check_user(ctx, req.user_id)
+    _require_owner_session(ctx, req.user_id)
 
     try:
         log.info(
@@ -596,6 +621,7 @@ def api_analyze_and_transform(
 ):
     """사진 분석 + 변형을 한 번에 수행. Claude가 사진을 분석하고, 결과를 바탕으로 즉시 변형."""
     _check_user(ctx, req.user_id)
+    req = _drop_anonymous_user_id(ctx, req)
     return _run_analyze_and_transform(req)
 
 
@@ -645,6 +671,7 @@ def api_start_analyze_job(
 ):
     """analyze-and-transform을 백그라운드 작업으로 시작하고 job_id를 돌려준다."""
     _check_user(ctx, req.user_id)
+    req = _drop_anonymous_user_id(ctx, req)
     owner = _ctx_uid(ctx)
     # 세션 uid도 키에 넣는다 — user_id가 빈 요청이 다른 사용자의 작업으로
     # 합쳐지면 조회가 404가 되기 때문이다.
@@ -840,7 +867,7 @@ def api_reference_images(
     ctx: AuthContext = Depends(require_auth),
 ):
     """사용자의 대표 사진 3장을 base64로 반환합니다."""
-    _check_user(ctx, user_id)
+    _require_owner_session(ctx, user_id)
 
     try:
         paths = get_reference_image_paths(user_id)
