@@ -96,7 +96,14 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
   - `APP_TOKEN`과 일치 → 서비스 토큰, 항상 통과.
   - 세션 없음/무효: `GAMDO_AUTH_REQUIRED`가 켜져 있으면 401 `session_invalid`.
     꺼져 있으면(과도기) 예전 동작 — `APP_TOKEN`이 있으면 401, 없으면 통과(경고 로그).
+    단, 대표 사진은 과도기에도 본인 세션으로만 다룬다 (아래).
 - `/api/firebase-token`은 과도기에도 세션이 필수다 (uid가 있어야 토큰을 만든다).
+- **대표 사진 보호** — 과도기에도 남의 `user_id`로 대표 사진을 읽거나 바꾸지 못한다.
+  서비스 토큰(`APP_TOKEN`)은 예외로 통과한다.
+  - `GET /api/reference-images/{user_id}`, `user_id`가 있는 `POST /api/analyze-user`:
+    세션이 없으면 401 `session_invalid` (모델도 부르지 않는다).
+  - `POST /api/analyze-and-transform`, `POST /api/jobs/analyze-and-transform`:
+    세션이 없으면 `user_id`를 비우고 진행한다 — 분석은 되지만 대표 사진 맞춤은 빠진다.
 - 인증 관련 에러 본문: `{"success": false, "error": "<메시지>", "error_code": "<코드>"}`
   (`session_invalid`, `forbidden_user`, `instagram_token_invalid`, `instagram_unavailable`,
   `session_not_configured`, `firebase_not_configured`).
@@ -104,7 +111,9 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
 ### 배포 순서
 
 1. 서버에 `GAMDO_SESSION_SECRET`을 넣고 배포한다 (`GAMDO_AUTH_REQUIRED`는 끈 채로).
-   기존 앱 빌드는 그대로 동작한다.
+   세션을 보내지 않는 기존 앱 빌드도 사진 분석·보정은 그대로 된다. 다만 위의 대표 사진
+   보호 때문에 스타일 분석(`user_id` 포함)과 대표 사진 조회는 401을 받고, 분석에서
+   대표 사진 맞춤이 빠진다.
 2. 세션을 보내는 새 앱을 배포하고, 사용자 대부분이 업데이트할 때까지 기다린다.
 3. `GAMDO_AUTH_REQUIRED=1`을 설정하고 서버를 재시작한다. 이때부터 옛 앱 빌드는 401을 받는다.
    옛 앱에 `APP_TOKEN`이 들어 있었다면 그 값은 여전히 서비스 토큰으로 통과하므로,
@@ -122,13 +131,13 @@ HTTP 200 + `success: false`로, 인증 오류는 위의 HTTP 상태 코드로 �
 | --- | --- | --- | --- |
 | GET | `/health` | 면제 | 상태 확인 |
 | GET | `/health/claude` | 면제 | 마지막 Claude CLI 점검 결과 (`ok`·`kind`·`checked_at`·`token_days_left`) |
-| POST | `/api/analyze-user` | 필요 | 게시글/피드/스토리 → 스타일 프로필. `user_id`가 있으면 대표 사진 3장을 저장 |
-| POST | `/api/analyze-and-transform` | 필요 | 사진 분석 + 보정 이미지 생성. `user_id`의 대표 사진을 목표값으로 사용 (동기, 구버전 앱용) |
+| POST | `/api/analyze-user` | 필요 (`user_id`가 있으면 세션 필수) | 게시글/피드/스토리 → 스타일 프로필. `user_id`가 있으면 대표 사진 3장을 저장 |
+| POST | `/api/analyze-and-transform` | 필요 | 사진 분석 + 보정 이미지 생성. `user_id`의 대표 사진을 목표값으로 사용 (세션 없으면 `user_id` 무시). 동기, 구버전 앱용 |
 | POST | `/api/jobs/analyze-and-transform` | 필요 | 위와 같은 작업을 백그라운드로 시작 → `job_id` (202) |
 | GET | `/api/jobs/{job_id}` | 필요 | 작업 상태·결과 조회 (폴링) |
 | POST | `/api/apply-transform` | 필요 | 슬라이더 값으로 보정 (미리보기/저장) |
 | POST | `/api/refine-transform` | 필요 | 결과 사진과 사용자 요청(말)으로 보정 값 고치기 — 값만 돌려주고 그리기는 apply-transform |
-| GET | `/api/reference-images/{user_id}` | 필요 | 대표 사진 base64 목록 |
+| GET | `/api/reference-images/{user_id}` | 세션 필수 | 대표 사진 base64 목록 (본인 것만) |
 | GET | `/api/instagram/callback` | 면제 | OAuth 콜백 → `gamdo://oauth/instagram` 리디렉션 |
 | POST | `/api/instagram/exchange-token` | 면제 | code → long-lived 토큰 교환. 세션도 함께 발급 |
 | POST | `/api/instagram/media` | 면제 | Instagram 미디어 목록 프록시 |
@@ -244,7 +253,8 @@ HTTP 200 + `success: false`로, 인증 오류는 위의 HTTP 상태 코드로 �
 { "success": false, "error_code": "job_not_found", "error": "..." }
 ```
 
-- 인증·인가는 동기 엔드포인트와 같다 (`user_id`가 세션 uid와 다르면 403). 세션으로 만든
+- 인증·인가는 동기 엔드포인트와 같다 (`user_id`가 세션 uid와 다르면 403, 세션이 없으면
+  `user_id`를 비우고 진행). 세션으로 만든
   작업은 같은 uid의 세션으로만 조회된다 (다르면 404 — 존재 여부를 드러내지 않는다).
 - 같은 요청(사진·프로필·user_id·media_type·reshape_enabled + 세션 uid)이 대기·진행 중이거나
   성공 후 보관 중이면 새 작업을 만들지 않고 그 `job_id`를 돌려준다. 실패한 작업은 합치지 않는다.
