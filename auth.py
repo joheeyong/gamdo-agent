@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 
@@ -84,6 +85,29 @@ def issue_session(uid: str, now: int | None = None) -> tuple[str, int]:
     ).encode("utf-8")
     payload_b64 = _b64e(payload)
     return f"{SESSION_VERSION}.{payload_b64}.{_sign(secret, payload_b64)}", exp
+
+
+# ── 게스트 세션 ──
+#
+# Instagram을 연결하지 않은 사용자("나중에 하기")도 사진 분석은 쓴다. 인증을 강제하면
+# (GAMDO_AUTH_REQUIRED) 이들은 내밀 세션이 없으므로, 계정 없이 받는 게스트 세션을 둔다.
+# 게스트 uid는 서버가 만든 무작위 값에 접두사를 붙인 것이다. Instagram user_id는
+# 숫자뿐이라 겹치지 않고, 접두사만 보고 "사용자 데이터가 없는 세션"임을 안다.
+# 게스트 세션은 누구나 받을 수 있으므로 신원 증명이 아니다 — 남용은 발급·사용
+# 양쪽의 요청 횟수 제한(ratelimit.py, IP 기준)으로 막는다.
+
+GUEST_UID_PREFIX = "guest:"
+
+
+def is_guest_uid(uid: str | None) -> bool:
+    return bool(uid) and uid.startswith(GUEST_UID_PREFIX)
+
+
+def issue_guest_session(now: int | None = None) -> tuple[str, int, str]:
+    """새 게스트 세션. (token, exp, uid) 반환."""
+    uid = GUEST_UID_PREFIX + secrets.token_hex(16)
+    token, exp = issue_session(uid, now=now)
+    return token, exp, uid
 
 
 def verify_session(token: str | None, now: int | None = None) -> str | None:
@@ -186,6 +210,10 @@ def create_firebase_token(uid: str) -> str | None:
 
     uid는 Instagram user_id 그대로 — RTDB 규칙 users/{userId}의 auth.uid와 맞춘다.
     """
+    # 게스트 uid로 토큰을 만들면 RTDB 규칙(auth.uid === $uid)이 users/guest:... 쓰기를
+    # 허용한다. 게스트에게는 서버에 둘 데이터가 없다.
+    if is_guest_uid(uid):
+        return None
     app = _firebase_app_or_none()
     if app is None:
         return None

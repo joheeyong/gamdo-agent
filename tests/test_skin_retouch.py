@@ -296,6 +296,9 @@ def test_피부_보정_토글은_작업_중복키를_바꾼다(monkeypatch):
     keys = []
 
     class _Store:
+        def find(self, key):
+            return None
+
         def submit(self, key, owner, fn):
             keys.append(key)
             return type("S", (), {"job_id": "j" * 16, "status": "queued"})()

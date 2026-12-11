@@ -67,7 +67,8 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
 | 이름 | 기본값 | 설명 |
 | --- | --- | --- |
 | `GAMDO_SESSION_SECRET` | (없음) | 세션 토큰 HMAC 서명 키. **32자 이상 랜덤.** 없거나 짧으면 세션 발급이 꺼진다 (`/api/session` 503, exchange-token의 세션 필드 null). 바꾸면 발급된 세션이 모두 무효가 된다. |
-| `GAMDO_AUTH_REQUIRED` | 꺼짐 | `1`/`true`/`yes`면 세션 없는 요청을 401 `session_invalid`로 막는다. 꺼져 있으면 과도기 규칙(아래). |
+| `GAMDO_AUTH_REQUIRED` | 꺼짐 | `1`/`true`/`yes`면 세션 없는 요청을 401 `session_invalid`로 막는다. 꺼져 있으면 과도기 규칙(아래). Instagram을 연결하지 않은 사용자는 게스트 세션(`/api/session/guest`)으로 통과한다. |
+| `GAMDO_RATE_LIMIT` | 켜짐 | `0`/`false`/`no`/`off`면 요청 횟수 제한을 끈다. 세부 한도는 아래 '요청 횟수 제한'. |
 | `APP_TOKEN` | (없음) | 서비스 토큰. `Authorization: Bearer <APP_TOKEN>`이면 항상 통과하고 uid 제한도 없다. 과도기에 설정돼 있으면 세션도 APP_TOKEN도 없는 요청은 401. |
 | `FIREBASE_SERVICE_ACCOUNT` | (없음) | Firebase 서비스 계정 JSON 파일 경로. `firebase` extra 설치 필요. 없으면 `/api/firebase-token`은 503 `firebase_not_configured`. |
 | `INSTAGRAM_CLIENT_ID` / `INSTAGRAM_CLIENT_SECRET` | (없음) | Instagram 로그인 OAuth 앱 자격증명 (code → token 교환). |
@@ -88,8 +89,15 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
   payload `{"uid": "<instagram user_id>", "iat": <unix초>, "exp": <unix초>}`, 유효기간 30일.
 - **인증 면제**: `/health`, `/health/claude`, `/api/instagram/callback`, `/api/instagram/exchange-token`,
   `/api/instagram/deauthorize`, `/api/instagram/data-deletion` (뒤의 둘은 Meta 서명 검증),
-  `/api/session`, `/api/instagram/media`, `/api/instagram/stories` (뒤의 둘은 요청의 IG
-  access_token 자체가 자격증명).
+  `/api/session`, `/api/session/guest`, `/api/instagram/media`, `/api/instagram/stories`
+  (뒤의 둘은 요청의 IG access_token 자체가 자격증명).
+- **게스트 세션** — Instagram을 연결하지 않은 사용자("나중에 하기")가 쓴다.
+  `POST /api/session/guest`가 uid `guest:<무작위>`인 세션을 준다 (형식·유효기간은 사용자 세션과 같다).
+  - 되는 것: 사진 분석(`analyze-and-transform`, `jobs/...`), `apply-transform`, `refine-transform`.
+    `user_id`는 비워서 보낸다 — 값이 있으면 403 `forbidden_user`.
+  - 안 되는 것: `analyze-user`·`reference-images/{user_id}` (403 `forbidden_user`),
+    `firebase-token`·`DELETE /api/me/data` (401 `session_invalid`). 게스트에게는 서버에 둔 데이터가 없다.
+  - 게스트 세션은 누구나 받을 수 있으므로 신원 증명이 아니다. 남용은 요청 횟수 제한(IP 기준)으로 막는다.
 - **그 외 엔드포인트**
   - 유효한 세션 → uid 확보. 요청의 `user_id`(본문 또는 경로)가 비어 있지 않고 uid와 다르면
     403 `forbidden_user` (`analyze-user`, `analyze-and-transform`, `reference-images/{user_id}`).
@@ -106,7 +114,39 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
     세션이 없으면 `user_id`를 비우고 진행한다 — 분석은 되지만 대표 사진 맞춤은 빠진다.
 - 인증 관련 에러 본문: `{"success": false, "error": "<메시지>", "error_code": "<코드>"}`
   (`session_invalid`, `forbidden_user`, `instagram_token_invalid`, `instagram_unavailable`,
-  `session_not_configured`, `firebase_not_configured`).
+  `session_not_configured`, `firebase_not_configured`, `rate_limited`).
+
+### 요청 횟수 제한
+
+분석 한 건은 Claude 호출 한 번과 수백 MB짜리 픽셀 처리다. 한도를 넘으면 429
+`{"success": false, "error": "<사용자에게 보여 줄 문장>", "error_code": "rate_limited", "retry_after": <초>}`와
+`Retry-After` 헤더로 답한다. 인증·인가에서 거절된 요청(401·403)은 세지 않는다.
+
+- **누구 몫으로 세는가** — Instagram 세션은 uid, 게스트 세션과 세션 없는 요청(과도기)은 IP.
+  게스트 uid로 세면 세션을 새로 받는 것만으로 한도를 벗어나기 때문이다.
+  서비스 토큰(`APP_TOKEN`)은 세지 않는다.
+- **IP** — uvicorn이 넣어 준 접속 주소다. uvicorn은 `127.0.0.1`(같은 기기의 ngrok)이 붙인
+  `X-Forwarded-For`만 믿는다. 다른 프록시 뒤에 둘 때는 `--forwarded-allow-ips`를 맞춰야
+  모든 요청이 프록시의 IP 한 몫으로 묶이지 않는다.
+- **같은 작업 재요청은 세지 않는다** — `jobs/analyze-and-transform`에 같은 요청을 다시 보내
+  기존 작업을 돌려받는 경우(앱의 백그라운드 복귀·재시도). 작업 조회(`GET /api/jobs/{id}`)와
+  `/health`도 세지 않는다.
+- 기록은 메모리에 있다 (프로세스 하나 전제, 재시작하면 초기화). 서버를 여러 대로 늘리면
+  공유 저장소로 바꿔야 한다.
+
+한도는 `"횟수/초"`를 쉼표로 이어 쓴다. 값이 틀리면 기본값을 쓰고 경고를 남긴다.
+
+| 환경변수 | 기본값 | 대상 |
+| --- | --- | --- |
+| `GAMDO_RATE_AI_USER` | `60/3600,300/86400` | Claude를 부르는 요청(분석 시작·다듬기·피드 스타일 분석) — 사용자 1명 |
+| `GAMDO_RATE_AI_GUEST` | `20/3600,60/86400` | 위와 같음 — 게스트·세션 없는 요청, IP 1개 |
+| `GAMDO_RATE_AI_GLOBAL` | `2000/86400` | 위와 같음 — 서버 전체 (계정·IP를 나눠도 넘지 못하는 상한) |
+| `GAMDO_RATE_RENDER_USER` | `90/60` | `apply-transform` — 사용자 1명 |
+| `GAMDO_RATE_RENDER_GUEST` | `45/60` | `apply-transform` — 게스트, IP 1개 |
+| `GAMDO_RATE_SESSION` | `20/600` | `/api/session`, `/api/instagram/exchange-token` — IP 1개 |
+| `GAMDO_RATE_GUEST_SESSION` | `10/3600,30/86400` | `/api/session/guest` — IP 1개 |
+| `GAMDO_RATE_INSTAGRAM` | `60/600` | `/api/instagram/media`, `/api/instagram/stories` — IP 1개 |
+| `GAMDO_RATE_LIGHT` | `120/60` | `reference-images`, `firebase-token`, `DELETE /api/me/data` — 사용자 1명 |
 
 ### 배포 순서
 
@@ -115,7 +155,9 @@ deploy/macos/uninstall.sh                               # 셋 다 끄고 등록 
    보호 때문에 스타일 분석(`user_id` 포함)과 대표 사진 조회는 401을 받고, 분석에서
    대표 사진 맞춤이 빠진다.
 2. 세션을 보내는 새 앱을 배포하고, 사용자 대부분이 업데이트할 때까지 기다린다.
-3. `GAMDO_AUTH_REQUIRED=1`을 설정하고 서버를 재시작한다. 이때부터 옛 앱 빌드는 401을 받는다.
+   새 앱은 Instagram을 연결하지 않았으면 게스트 세션을 받아 보낸다.
+3. `GAMDO_AUTH_REQUIRED=1`을 설정하고 서버를 재시작한다. 이때부터 옛 앱 빌드는 401을 받는다
+   (세션을 보내지 않는 빌드 전부, 그리고 게스트 세션을 모르는 빌드의 미연결 사용자).
    옛 앱에 `APP_TOKEN`이 들어 있었다면 그 값은 여전히 서비스 토큰으로 통과하므로,
    함께 바꾸거나 비운다.
 4. (선택) Firebase: 서비스 계정 JSON을 서버에 두고 `FIREBASE_SERVICE_ACCOUNT`를 설정,
@@ -137,14 +179,15 @@ HTTP 200 + `success: false`로, 인증 오류는 위의 HTTP 상태 코드로 �
 | GET | `/api/jobs/{job_id}` | 필요 | 작업 상태·결과 조회 (폴링) |
 | POST | `/api/apply-transform` | 필요 | 슬라이더 값으로 보정 (미리보기/저장) |
 | POST | `/api/refine-transform` | 필요 | 결과 사진과 사용자 요청(말)으로 보정 값 고치기 — 값만 돌려주고 그리기는 apply-transform |
-| GET | `/api/reference-images/{user_id}` | 세션 필수 | 대표 사진 base64 목록 (본인 것만) |
+| GET | `/api/reference-images/{user_id}` | 사용자 세션 필수 (게스트 불가) | 대표 사진 base64 목록 (본인 것만) |
 | GET | `/api/instagram/callback` | 면제 | OAuth 콜백 → `gamdo://oauth/instagram` 리디렉션 |
 | POST | `/api/instagram/exchange-token` | 면제 | code → long-lived 토큰 교환. 세션도 함께 발급 |
 | POST | `/api/instagram/media` | 면제 | Instagram 미디어 목록 프록시 |
 | POST | `/api/instagram/stories` | 면제 | Instagram 스토리 목록 프록시 |
 | POST | `/api/session` | 면제 | IG long-lived 토큰 → 감도 세션 재발급 |
-| POST | `/api/firebase-token` | 세션 필수 | Firebase 커스텀 토큰 (uid = Instagram user_id) |
-| DELETE | `/api/me/data` | 세션 필수 | 앱의 'Instagram 연결 해제' — 세션 사용자의 서버 데이터(대표 사진) 삭제 |
+| POST | `/api/session/guest` | 면제 | Instagram 미연결 사용자의 게스트 세션 발급. 응답 `data`: `{session_token, session_expires_at, user_id: "guest:...", guest: true}` |
+| POST | `/api/firebase-token` | 사용자 세션 필수 (게스트 불가) | Firebase 커스텀 토큰 (uid = Instagram user_id) |
+| DELETE | `/api/me/data` | 사용자 세션 필수 (게스트 불가) | 앱의 'Instagram 연결 해제' — 세션 사용자의 서버 데이터(대표 사진) 삭제 |
 | POST | `/api/instagram/deauthorize` | Meta 서명 | Meta 연결 해제 콜백 (`signed_request`) → 해당 사용자 데이터 삭제 |
 | POST | `/api/instagram/data-deletion` | Meta 서명 | Meta 데이터 삭제 콜백 → 삭제 후 `{url, confirmation_code}` |
 

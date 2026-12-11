@@ -211,6 +211,21 @@ class JobStore:
                 snap = self._snapshot(job, _now())
         return snap
 
+    def find(self, key: str) -> JobSnapshot | None:
+        """같은 key로 submit하면 새로 만들지 않고 돌려줄 작업. 없으면 None.
+
+        submit과 같은 기준이다 (대기·진행 중이거나 성공 후 보관 중). 호출하는 쪽이
+        "이 요청이 새 작업을 만드는가"를 미리 알아 요청 횟수를 셀지 정하는 데 쓴다.
+        """
+        with self._lock:
+            now = _now()
+            self._cleanup(now)
+            job_id = self._by_key.get(key)
+            job = self._jobs.get(job_id) if job_id else None
+            if job is None or job.status == ERROR:
+                return None
+            return self._snapshot(job, now)
+
     def get(self, job_id: str) -> JobSnapshot | None:
         with self._lock:
             now = _now()

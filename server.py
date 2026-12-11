@@ -22,6 +22,7 @@ import httpx
 
 import auth
 import jobs
+import ratelimit
 from body_check import calibrate_body_reshape
 from models import (
     AnalyzeAndTransformRequest,
@@ -214,18 +215,42 @@ class AuthError(Exception):
         self.message = message
 
 
+class RateLimited(AuthError):
+    """요청 횟수 제한에 걸렸다 → 429. 본문 형식은 인증 에러와 같고 retry_after(초)가 붙는다."""
+
+    def __init__(self, retry_after: float):
+        self.retry_after = max(1, math.ceil(retry_after))
+        super().__init__(429, "rate_limited", _rate_limit_message(self.retry_after))
+
+
+def _rate_limit_message(seconds: int) -> str:
+    """사용자에게 그대로 보여 줄 문장. 초 단위 숫자는 읽기 어려워 분·시간으로 올림한다."""
+    if seconds < 60:
+        return "요청이 너무 많아요. 잠시 후 다시 시도해 주세요"
+    if seconds < 3600:
+        return f"요청이 너무 많아요. {math.ceil(seconds / 60)}분 후 다시 시도해 주세요"
+    return f"요청이 너무 많아요. {math.ceil(seconds / 3600)}시간 후 다시 시도해 주세요"
+
+
 @app.exception_handler(AuthError)
 async def _auth_error_handler(_request: Request, exc: AuthError):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"success": False, "error": exc.message, "error_code": exc.error_code},
-    )
+    content = {"success": False, "error": exc.message, "error_code": exc.error_code}
+    headers = None
+    if isinstance(exc, RateLimited):
+        content["retry_after"] = exc.retry_after
+        headers = {"Retry-After": str(exc.retry_after)}
+    return JSONResponse(status_code=exc.status_code, content=content, headers=headers)
 
 
 @dataclass(frozen=True)
 class AuthContext:
-    uid: str | None = None   # 유효한 세션의 Instagram user_id
+    uid: str | None = None   # 유효한 세션의 uid — Instagram user_id 또는 게스트 uid(guest:...)
     service: bool = False    # APP_TOKEN(서비스 토큰)으로 들어온 요청
+
+    @property
+    def guest(self) -> bool:
+        """Instagram을 연결하지 않은 게스트 세션인가. 게스트에게는 서버에 둔 데이터가 없다."""
+        return auth.is_guest_uid(self.uid)
 
 
 def _session_invalid() -> AuthError:
@@ -263,9 +288,13 @@ def require_auth(request: Request, authorization: str | None = Header(None)) -> 
 
 
 def require_session(authorization: str | None = Header(None)) -> AuthContext:
-    """세션이 반드시 있어야 하는 엔드포인트용 (과도기에도). 서비스 토큰도 안 된다 — uid가 없다."""
+    """Instagram 사용자의 세션이 반드시 있어야 하는 엔드포인트용 (과도기에도).
+
+    서비스 토큰도 안 된다 — uid가 없다. 게스트 세션도 안 된다 — 이 엔드포인트들은
+    사용자별 데이터(대표 사진·Firebase 토큰)를 다루는데 게스트에게는 그런 것이 없다.
+    """
     uid = auth.verify_session(auth.parse_bearer(authorization))
-    if not uid:
+    if not uid or auth.is_guest_uid(uid):
         raise _session_invalid()
     return AuthContext(uid=uid)
 
@@ -307,6 +336,83 @@ def _drop_anonymous_user_id(ctx: AuthContext | None, req: AnalyzeAndTransformReq
     return req
 
 
+# ── 요청 횟수 제한 (ratelimit.py) ──
+#
+# 누구 몫으로 세는가:
+# - 서비스 토큰: 세지 않는다 (운영 도구).
+# - Instagram 세션: uid 기준. 같은 사람이 와이파이↔데이터로 IP가 바뀌어도 한 몫이다.
+# - 게스트 세션·세션 없음(과도기): IP 기준. 게스트 uid는 누구나 새로 받을 수 있어
+#   uid로 세면 세션을 다시 받는 것만으로 제한을 벗어난다.
+# 기본값은 정상 사용(사진 수십 장 일괄 보정 포함)에는 닿지 않고, 반복 호출로
+# LLM 사용량·서버 메모리를 바닥내는 것은 막는 수준이다. env로 바꾼다 ("횟수/초,...").
+# IP는 uvicorn이 넣어 준 request.client다 — ngrok(127.0.0.1)이 붙인 X-Forwarded-For만
+# 믿고, 직접 붙은 클라이언트가 보낸 헤더는 무시한다.
+
+_RATE_DEFAULTS: dict[str, tuple[str, str]] = {
+    # Claude를 부르는 요청: 분석 시작·다듬기·피드 스타일 분석
+    "ai_user": ("GAMDO_RATE_AI_USER", "60/3600,300/86400"),
+    "ai_guest": ("GAMDO_RATE_AI_GUEST", "20/3600,60/86400"),
+    # 서버 전체 하루 상한 — 계정·IP를 아무리 나눠도 넘지 못하는 마지막 방어선
+    "ai_global": ("GAMDO_RATE_AI_GLOBAL", "2000/86400"),
+    # 픽셀 처리만 하는 요청 (apply-transform: 기록 다시 열기·저장·다듬기 반영)
+    "render_user": ("GAMDO_RATE_RENDER_USER", "90/60"),
+    "render_guest": ("GAMDO_RATE_RENDER_GUEST", "45/60"),
+    # 세션 발급 (Instagram 호출을 유발한다)
+    "session": ("GAMDO_RATE_SESSION", "20/600"),
+    "guest_session": ("GAMDO_RATE_GUEST_SESSION", "10/3600,30/86400"),
+    # Instagram 프록시 (미디어·스토리 목록)
+    "instagram": ("GAMDO_RATE_INSTAGRAM", "60/600"),
+    # 가벼운 사용자 요청 (대표 사진 조회·Firebase 토큰·데이터 삭제)
+    "light": ("GAMDO_RATE_LIGHT", "120/60"),
+}
+
+_rate_limiter = ratelimit.RateLimiter()
+
+
+def _rules(name: str) -> tuple[ratelimit.Rule, ...]:
+    env, default = _RATE_DEFAULTS[name]
+    return ratelimit.rules_from_env(env, default)
+
+
+def _client_ip(request: Request | None) -> str:
+    return request.client.host if request is not None and request.client else "unknown"
+
+
+def _enforce(checks: list[tuple[str, tuple[ratelimit.Rule, ...]]], what: str) -> None:
+    if not ratelimit.enabled():
+        return
+    retry_after = _rate_limiter.check(checks)
+    if retry_after is not None:
+        # 키(uid·IP)는 남기지 않는다. 어느 제한에 걸렸는지만.
+        log.warning("ratelimit: %s 제한 초과 (retry_after=%ds)", what, math.ceil(retry_after))
+        raise RateLimited(retry_after)
+
+
+def _limit_by_ip(request: Request, bucket: str) -> None:
+    """세션 없이 부르는 엔드포인트용 — IP 기준."""
+    _enforce([(f"{bucket}:ip:{_client_ip(request)}", _rules(bucket))], bucket)
+
+
+def _limit(request: Request, ctx: AuthContext | None, bucket: str) -> None:
+    """인증된 요청의 횟수 제한. bucket은 "ai" | "render" | "light".
+
+    ctx가 AuthContext가 아니면(테스트가 엔드포인트 함수를 직접 부른 경우) 건너뛴다 —
+    HTTP로 들어온 요청에는 FastAPI가 항상 require_auth 결과를 넣는다.
+    """
+    if not isinstance(ctx, AuthContext) or ctx.service:
+        return
+    is_user = bool(ctx.uid) and not ctx.guest
+    who = f"user:{ctx.uid}" if is_user else f"ip:{_client_ip(request)}"
+    if bucket == "light":
+        rules = _rules("light")
+    else:
+        rules = _rules(f"{bucket}_user" if is_user else f"{bucket}_guest")
+    checks = [(f"{bucket}:{who}", rules)]
+    if bucket == "ai":
+        checks.append(("ai:global", _rules("ai_global")))
+    _enforce(checks, bucket)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "gamdo-agent"}
@@ -339,9 +445,14 @@ def health_claude():
 def api_analyze_user(
     req: AnalyzeUserRequest,
     ctx: AuthContext = Depends(require_auth),
+    request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """사용자의 게시글/피드/스토리를 분석하여 스타일 프로필을 반환합니다."""
+    # 피드 스타일 분석은 Instagram을 연결한 사용자의 기능이다. 게스트는 분석할 피드가 없다.
+    if isinstance(ctx, AuthContext) and ctx.guest:
+        raise AuthError(403, "forbidden_user", "Instagram을 연결한 뒤 이용할 수 있습니다")
     _require_owner_session(ctx, req.user_id)
+    _limit(request, ctx, "ai")
 
     try:
         log.info(
@@ -618,10 +729,12 @@ def _run_analyze_and_transform(
 def api_analyze_and_transform(
     req: AnalyzeAndTransformRequest,
     ctx: AuthContext = Depends(require_auth),
+    request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """사진 분석 + 변형을 한 번에 수행. Claude가 사진을 분석하고, 결과를 바탕으로 즉시 변형."""
     _check_user(ctx, req.user_id)
     req = _drop_anonymous_user_id(ctx, req)
+    _limit(request, ctx, "ai")
     return _run_analyze_and_transform(req)
 
 
@@ -668,6 +781,7 @@ def _analyze_job_fn(req: AnalyzeAndTransformRequest):
 def api_start_analyze_job(
     req: AnalyzeAndTransformRequest,
     ctx: AuthContext = Depends(require_auth),
+    request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """analyze-and-transform을 백그라운드 작업으로 시작하고 job_id를 돌려준다."""
     _check_user(ctx, req.user_id)
@@ -679,6 +793,11 @@ def api_start_analyze_job(
         req.image_base64, req.style_profile, req.user_id,
         req.media_type, req.reshape_enabled, owner, req.skin_retouch_enabled,
     )
+    # 같은 요청이 이미 돌고 있거나 결과를 보관 중이면 그 작업을 돌려줄 뿐 Claude를
+    # 다시 부르지 않는다. 앱은 백그라운드 복귀·재시도 때 같은 요청을 다시 보내므로,
+    # 그런 요청까지 세면 정상 사용자가 제한에 걸린다. 새 작업만 센다.
+    if _job_store.find(key) is None:
+        _limit(request, ctx, "ai")
     try:
         snap = _job_store.submit(key, owner, _analyze_job_fn(req))
     except jobs.JobQueueFull:
@@ -718,8 +837,10 @@ def api_get_job(
 def api_apply_transform(
     req: ApplyTransformRequest,
     ctx: AuthContext = Depends(require_auth),
+    request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """슬라이더 값으로 수동 변형. 원본에서 항상 새로 적용 (누적 열화 방지)."""
+    _limit(request, ctx, "render")
     try:
         params = {
             "brightness": req.brightness,
@@ -816,6 +937,7 @@ _refine_semaphore = threading.BoundedSemaphore(_REFINE_SLOTS)
 def api_refine_transform(
     req: RefineTransformRequest,
     ctx: AuthContext = Depends(require_auth),
+    http_request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """보정 결과를 보고 사용자가 말한 방향으로 보정 값을 고친다.
 
@@ -827,6 +949,7 @@ def api_refine_transform(
     request = req.request.strip()
     if not request:
         return RefineTransformResponse(success=False, error="원하는 방향을 적어 주세요.")
+    _limit(http_request, ctx, "ai")
     if not _refine_semaphore.acquire(timeout=1):
         raise AuthError(503, "busy", "요청이 많아 잠시 후 다시 시도해 주세요")
     try:
@@ -865,9 +988,11 @@ def api_refine_transform(
 def api_reference_images(
     user_id: str,
     ctx: AuthContext = Depends(require_auth),
+    request: Request = None,  # FastAPI가 채운다. 함수를 직접 부르는 테스트는 생략한다
 ):
     """사용자의 대표 사진 3장을 base64로 반환합니다."""
     _require_owner_session(ctx, user_id)
+    _limit(request, ctx, "light")
 
     try:
         paths = get_reference_image_paths(user_id)
@@ -926,8 +1051,9 @@ async def _signed_request_user(request: Request) -> str | None:
 
 
 @app.delete("/api/me/data")
-def api_delete_my_data(ctx: AuthContext = Depends(require_session)):
+def api_delete_my_data(request: Request, ctx: AuthContext = Depends(require_session)):
     """앱의 '연결 해제·데이터 삭제'. 세션의 사용자 데이터만 지운다."""
+    _limit(request, ctx, "light")
     deleted = _delete_user(ctx.uid)
     log.info("me/data: delete requested (deleted=%s)", deleted)
     return {"success": True, "deleted": deleted, "error": None}
@@ -957,11 +1083,12 @@ async def api_instagram_data_deletion(request: Request):
 
 
 @app.post("/api/instagram/exchange-token", response_model=InstagramExchangeTokenResponse)
-def api_instagram_exchange_token(req: InstagramExchangeTokenRequest):
+def api_instagram_exchange_token(req: InstagramExchangeTokenRequest, request: Request):
     """Authorization code → short-lived access_token 교환 (client_secret 보호).
 
     인증 면제 — 앱은 아직 세션이 없는 상태로 부른다. 성공하면 감도 세션도 함께 발급한다.
     """
+    _limit_by_ip(request, "session")
     if not INSTAGRAM_CLIENT_ID or not INSTAGRAM_CLIENT_SECRET:
         return InstagramExchangeTokenResponse(
             success=False,
@@ -1034,11 +1161,12 @@ def api_instagram_exchange_token(req: InstagramExchangeTokenRequest):
 
 
 @app.post("/api/instagram/media", response_model=InstagramMediaResponse)
-def api_instagram_media(req: InstagramMediaRequest):
+def api_instagram_media(req: InstagramMediaRequest, request: Request):
     """Instagram 미디어 목록을 프록시 조회 (페이지네이션 포함).
 
     인증 면제 — 요청의 IG access_token 자체가 자격증명이다.
     """
+    _limit_by_ip(request, "instagram")
     try:
         log.info("instagram/media: fetching media list")
 
@@ -1088,8 +1216,9 @@ def api_instagram_media(req: InstagramMediaRequest):
 
 
 @app.post("/api/instagram/stories", response_model=InstagramStoriesResponse)
-def api_instagram_stories(req: InstagramStoriesRequest):
+def api_instagram_stories(req: InstagramStoriesRequest, request: Request):
     """Instagram 스토리 목록을 프록시 조회. 인증 면제 (IG access_token이 자격증명)."""
+    _limit_by_ip(request, "instagram")
     try:
         log.info("instagram/stories: fetching stories")
 
@@ -1128,8 +1257,12 @@ def api_instagram_stories(req: InstagramStoriesRequest):
 
 
 def _try_issue_session(uid: str) -> tuple[str | None, int | None]:
-    """세션 발급. 비밀키가 없거나 uid가 비었으면 (None, None)."""
-    if not uid:
+    """세션 발급. 비밀키가 없거나 uid가 비었으면 (None, None).
+
+    Instagram이 준 user_id로만 부른다. 게스트 접두사가 붙은 값이 오면 발급하지 않는다 —
+    그런 세션은 게스트로 취급돼 사용자 데이터 엔드포인트에서 거절된다.
+    """
+    if not uid or auth.is_guest_uid(uid):
         return None, None
     try:
         return auth.issue_session(uid)
@@ -1138,12 +1271,13 @@ def _try_issue_session(uid: str) -> tuple[str | None, int | None]:
 
 
 @app.post("/api/session", response_model=SessionResponse)
-def api_session(req: SessionRequest):
+def api_session(req: SessionRequest, request: Request):
     """Instagram long-lived 토큰을 확인하고 감도 세션을 발급한다. 인증 면제.
 
     앱은 로그인 복원 시(세션이 없거나 만료 7일 이내)와 API가 session_invalid로
     401을 줬을 때 부른다.
     """
+    _limit_by_ip(request, "session")
     if not auth.session_configured():
         raise AuthError(503, "session_not_configured", "서버에 세션 비밀키가 설정되지 않았습니다")
 
@@ -1188,6 +1322,13 @@ def api_session(req: SessionRequest):
         log.error("session: Instagram 응답에 user_id가 없음")
         raise AuthError(502, "instagram_unavailable", "Instagram 응답에 사용자 ID가 없습니다")
 
+    # Instagram user_id는 숫자다. 게스트 접두사가 붙은 값이 올 일은 없지만, 온다면
+    # 게스트 세션과 구분할 수 없으므로 발급하지 않는다.
+    candidates = [c for c in candidates if not auth.is_guest_uid(c)]
+    if not candidates:
+        log.error("session: Instagram 응답의 user_id 형식이 올바르지 않음")
+        raise AuthError(502, "instagram_unavailable", "Instagram 응답에 사용자 ID가 없습니다")
+
     claimed = (req.user_id or "").strip()
     if claimed:
         if claimed not in candidates:
@@ -1205,12 +1346,33 @@ def api_session(req: SessionRequest):
     )
 
 
+@app.post("/api/session/guest", response_model=SessionResponse)
+def api_guest_session(request: Request):
+    """Instagram을 연결하지 않은 사용자용 게스트 세션을 발급한다. 인증 면제.
+
+    게스트 세션으로는 사진 분석·보정·다듬기만 된다. 대표 사진·스타일 분석·Firebase
+    토큰처럼 사용자별 데이터를 다루는 엔드포인트는 받지 않는다.
+    누구나 받을 수 있으므로 발급 횟수를 IP 기준으로 제한하고, 게스트의 분석 횟수도
+    uid가 아니라 IP로 센다 (세션을 새로 받아 제한을 벗어나지 못하게).
+    """
+    _limit_by_ip(request, "guest_session")
+    if not auth.session_configured():
+        raise AuthError(503, "session_not_configured", "서버에 세션 비밀키가 설정되지 않았습니다")
+    token, exp, uid = auth.issue_guest_session()
+    log.info("session: guest issued")
+    return SessionResponse(
+        success=True,
+        data={"session_token": token, "session_expires_at": exp, "user_id": uid, "guest": True},
+    )
+
+
 @app.post("/api/firebase-token", response_model=FirebaseTokenResponse)
-def api_firebase_token(ctx: AuthContext = Depends(require_session)):
+def api_firebase_token(request: Request, ctx: AuthContext = Depends(require_session)):
     """세션 uid로 Firebase 커스텀 토큰을 만든다 (RTDB 규칙의 auth.uid = Instagram user_id).
 
     서비스 계정이 없거나 firebase-admin이 없으면 503 — 앱은 Firebase Auth 없이 진행한다.
     """
+    _limit(request, ctx, "light")
     try:
         token = auth.create_firebase_token(ctx.uid)
     except Exception as e:
