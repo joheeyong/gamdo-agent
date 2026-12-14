@@ -116,6 +116,7 @@ class JobStore:
         self._by_key: dict[str, str] = {}
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._sweep_timer: threading.Timer | None = None
 
     # ── 내부 (락을 잡은 상태에서만 호출) ──
 
@@ -141,6 +142,19 @@ class JobStore:
             )
             for j in finished[:overflow]:
                 self._remove(j)
+
+    def _schedule_sweep(self) -> None:
+        """보관 시간이 지나면 한 번 정리하도록 예약한다 (예약은 한 번에 하나).
+
+        정리(_cleanup)는 원래 요청이 들어올 때만 돈다. 그래서 마지막 작업 뒤로
+        요청이 없으면 결과 사진(작업당 수 MB)이 보관 시간을 넘겨 끝없이 남았다.
+        """
+        if self._sweep_timer is not None:
+            return
+        timer = threading.Timer(self.ttl_seconds + 1.0, self.sweep)
+        timer.daemon = True
+        self._sweep_timer = timer
+        timer.start()
 
     def _snapshot(self, job: Job, now: float) -> JobSnapshot:
         end = job.finished_at if job.finished_at is not None else now
@@ -226,6 +240,18 @@ class JobStore:
                 return None
             return self._snapshot(job, now)
 
+    def sweep(self) -> int:
+        """보관 시간이 지난 작업을 지운다. 남은 작업 수를 돌려준다.
+
+        끝난 작업이 아직 남아 있으면 다음 정리를 다시 예약한다.
+        """
+        with self._lock:
+            self._sweep_timer = None
+            self._cleanup(_now())
+            if any(j.finished_at is not None for j in self._jobs.values()):
+                self._schedule_sweep()
+            return len(self._jobs)
+
     def get(self, job_id: str) -> JobSnapshot | None:
         with self._lock:
             now = _now()
@@ -264,6 +290,7 @@ class JobStore:
             else:
                 job.status = job.stage = ERROR
                 job.error = error
+            self._schedule_sweep()
 
     def _run(self, job_id: str) -> None:
         """워커 스레드 본체. 어떤 예외도 밖으로 내보내지 않는다."""
@@ -297,5 +324,8 @@ class JobStore:
     def shutdown(self, wait: bool = False) -> None:
         with self._lock:
             executor, self._executor = self._executor, None
+            timer, self._sweep_timer = self._sweep_timer, None
+        if timer is not None:
+            timer.cancel()
         if executor is not None:
             executor.shutdown(wait=wait, cancel_futures=True)

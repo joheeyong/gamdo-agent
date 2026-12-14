@@ -2062,6 +2062,9 @@ def prefix_tilt_comment(comment: str, tilt: float | None) -> str:
 _LUMA_PERCENTILES = [1, 5, 10, 25, 50, 75, 90, 95, 99]
 
 # (경로, mtime) → 통계. 요청마다 다시 읽지 않기 위한 캐시.
+# 사진이 바뀌면(mtime) 키도 바뀌어 옛 항목은 다시 쓰이지 않는다. 상한이 없으면
+# 스타일을 다시 분석할 때마다 한 칸씩 영영 쌓이므로 오래된 것부터 버린다.
+_REF_CACHE_MAX = 256
 _ref_cache: dict[tuple, dict[str, Any]] = {}
 
 
@@ -2120,6 +2123,11 @@ def measure_reference_target(ref_paths: list[str]) -> dict[str, Any] | None:
         target["saturation"], target["warmth"],
     )
     _ref_cache[key] = target
+    while len(_ref_cache) > _REF_CACHE_MAX:
+        try:
+            del _ref_cache[next(iter(_ref_cache))]  # dict는 넣은 순서를 지킨다
+        except (StopIteration, KeyError, RuntimeError):
+            break  # 다른 스레드가 먼저 지웠다
     return target
 
 
